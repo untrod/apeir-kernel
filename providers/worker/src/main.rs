@@ -320,6 +320,12 @@ fn openai_request_body(
     if let Some(response_format) = &invocation.response_format {
         body["response_format"] = response_format.clone();
     }
+    if let Some(thinking) = &invocation.thinking {
+        body["thinking"] = thinking.clone();
+    }
+    if let Some(reasoning_effort) = &invocation.reasoning_effort {
+        body["reasoning_effort"] = json!(reasoning_effort);
+    }
     if let Some(max_tokens) = invocation.max_output_tokens {
         body["max_tokens"] = json!(max_tokens);
     }
@@ -661,6 +667,8 @@ mod tests {
             input: Value::Null,
             tools: vec![json!({"type": "function", "function": {"name": "probe"}})],
             response_format: Some(json!({"type": "json_object"})),
+            thinking: Some(json!({"type": "disabled"})),
+            reasoning_effort: Some("none".into()),
             max_output_tokens: Some(128),
             temperature: Some(0.25),
         })
@@ -670,6 +678,8 @@ mod tests {
         let body = openai_request_body(&request, Some(&invocation));
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(body["tools"][0]["function"]["name"], "probe");
+        assert_eq!(body["thinking"]["type"], "disabled");
+        assert_eq!(body["reasoning_effort"], "none");
         assert_eq!(body["max_tokens"], 128);
         assert_eq!(body["temperature"], 0.25);
     }
@@ -683,6 +693,8 @@ mod tests {
             input: Value::Null,
             tools: Vec::new(),
             response_format: None,
+            thinking: None,
+            reasoning_effort: None,
             max_output_tokens: None,
             temperature: None,
         };

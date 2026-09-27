@@ -88,6 +88,10 @@ pub struct ModelInvocationInput {
     #[serde(default)]
     pub response_format: Option<Value>,
     #[serde(default)]
+    pub thinking: Option<Value>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
     pub max_output_tokens: Option<u64>,
     #[serde(default)]
     pub temperature: Option<f64>,
@@ -103,6 +107,23 @@ impl ModelInvocationInput {
         }
         if self.max_output_tokens == Some(0) {
             return Err("max_output_tokens must be positive".into());
+        }
+        if let Some(thinking) = &self.thinking {
+            let mode = thinking.as_object().and_then(|value| {
+                (value.len() == 1)
+                    .then(|| value.get("type").and_then(Value::as_str))
+                    .flatten()
+            });
+            if !matches!(mode, Some("enabled" | "disabled")) {
+                return Err("thinking must contain only type=enabled or type=disabled".into());
+            }
+        }
+        if self
+            .reasoning_effort
+            .as_deref()
+            .is_some_and(|value| !matches!(value, "none" | "low" | "high" | "max"))
+        {
+            return Err("reasoning_effort must be none, low, high, or max".into());
         }
         if self
             .temperature
@@ -285,12 +306,17 @@ mod tests {
             input: Value::Null,
             tools: Vec::new(),
             response_format: None,
+            thinking: Some(serde_json::json!({"type": "disabled"})),
+            reasoning_effort: Some("none".into()),
             max_output_tokens: Some(64),
             temperature: Some(0.5),
         };
         assert!(input.validate().is_ok());
         let mut invalid = input;
         invalid.temperature = Some(3.0);
+        assert!(invalid.validate().is_err());
+        invalid.temperature = Some(0.5);
+        invalid.reasoning_effort = Some("unbounded".into());
         assert!(invalid.validate().is_err());
     }
 }
