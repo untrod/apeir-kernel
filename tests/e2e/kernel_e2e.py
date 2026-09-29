@@ -11,6 +11,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -734,16 +735,37 @@ class KernelProcessTests(unittest.TestCase):
                 else:
                     self.fail("reality service fixture did not start")
 
+                journal = root / "reality.db"
                 config = root / "reality-config.json"
                 config.write_text(json.dumps({
-                    "schema_version": 1,
-                    "target": "service:nki-test",
-                    "subject": "service:nki-test",
-                    "service_address": f"{service_address[0]}:{service_address[1]}",
+                    "schema_version": 2,
+                    "artifact_bridge": {
+                        "program": sys.executable,
+                        "root": str(journal.with_suffix(".evidence")),
+                    },
+                    "targets": [{
+                        "subject": "service:nki-test",
+                        "target_binding": {
+                            "schema_version": 1,
+                            "target_ref": "service:nki-test",
+                            "target_kind": "http-service",
+                            "node_id": "local-node",
+                            "adapter_id": "apeir.http-service/v1",
+                            "adapter_revision": "1",
+                            "endpoint_binding": {
+                                "address": f"{service_address[0]}:{service_address[1]}"
+                            },
+                            "allowed_effect_schemas": ["apeir.service-health/v1"],
+                            "revision": "target-1",
+                        },
+                    }],
                 }), encoding="utf-8")
-                journal = root / "reality.db"
                 environment = os.environ.copy()
                 environment["NOUS_NKI_TOKEN"] = self.auth_token
+                fixture_modules = ROOT / "tests/e2e/fixtures"
+                environment["PYTHONPATH"] = os.pathsep.join(filter(None, (
+                    str(fixture_modules), environment.get("PYTHONPATH", "")
+                )))
                 daemon = subprocess.Popen(
                     [str(NOUSD), "serve", str(journal), str(WORKER),
                      f"{daemon_address[0]}:{daemon_address[1]}", str(config)],
