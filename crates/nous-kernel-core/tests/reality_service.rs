@@ -409,3 +409,51 @@ fn crash_after_execute_recovers_without_replaying_provider() {
     assert!(recovered.success());
     assert_eq!(fs::read_to_string(&counter).unwrap(), "1");
 }
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn crash_after_lease_grant_recovers_without_dispatching_provider() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal = directory.path().join("crash-before-intent.db");
+    let counter = directory.path().join("provider-count.txt");
+    let crashed = Command::new(env!("CARGO_BIN_EXE_reality_fault_worker"))
+        .arg("execute")
+        .arg(&journal)
+        .arg(&counter)
+        .env("NOUS_FAULT_POINT", "resource.after_grant")
+        .env("NOUS_FAULT_OPERATION", "crash-after-execute")
+        .status()
+        .unwrap();
+    assert!(!crashed.success());
+    assert!(!counter.exists());
+
+    let core = Arc::new(BootCore::open(&journal).unwrap());
+    let runtime = KernelRuntime::new(core.clone(), SuccessProvider);
+    let workload = "workload-crash-after-execute";
+    let entries = core.journal.read_workload(workload).unwrap();
+    let grant = entries
+        .iter()
+        .find(|entry| entry.object_type == "ResourceLease" && entry.new_phase == "ACTIVE")
+        .expect("crash must occur after the durable grant");
+    assert!(!entries.iter().any(|entry| entry.object_type == "Operation"));
+
+    assert!(runtime.recover().await.unwrap().is_empty());
+    assert!(runtime.recover().await.unwrap().is_empty());
+    let entries = core.journal.read_workload(workload).unwrap();
+    let revocations: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.object_type == "ResourceLease" && entry.new_phase == "REVOKED")
+        .collect();
+    assert_eq!(revocations.len(), 1);
+    let revoked = revocations[0];
+    assert_eq!(revoked.object_id, grant.object_id);
+    assert_eq!(revoked.fencing_token, grant.fencing_token);
+    let grant: serde_json::Value = serde_json::from_slice(&grant.payload).unwrap();
+    let revoked: serde_json::Value = serde_json::from_slice(&revoked.payload).unwrap();
+    assert_eq!(revoked["lease_id"], grant["lease"]["lease_id"]);
+    assert_eq!(revoked["fencing_token"], grant["fencing_token"]);
+    assert!(!entries.iter().any(|entry| matches!(
+        entry.object_type.as_str(),
+        "Operation" | "OperationReceipt" | "StepCommit"
+    )));
+}

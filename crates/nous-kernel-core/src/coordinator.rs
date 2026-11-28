@@ -8,7 +8,7 @@ use nous_resource::admission::{AdmissionController, AdmissionDecision};
 use nous_resource::{FencedLease, LeaseManager};
 use nous_scheduler::placement::{DevicePlacementInfo, EnginePlacementInfo, NodeInfo};
 use nous_scheduler::{DecisionTrace, SchedulerCore, SchedulerCoreConfig};
-use nous_state::journal::EntryType;
+use nous_state::journal::{EntryType, JournalEntry};
 use nous_state::{ExecutionProfile, ExecutionProfileStore};
 use nous_types::resource::{ResourceDomain, ResourceVector};
 use nous_types::workload::WorkloadSpec;
@@ -188,6 +188,7 @@ impl<P: Provider> KernelRuntime<P> {
             let _ = self.leases.release(&fenced_lease.lease.lease_id);
             return Err(error);
         }
+        crate::fault::trigger(crate::FaultPoint::ResourceAfterGrant, &request.operation_id);
         if !self
             .leases
             .authorize(&fenced_lease.lease.lease_id, &fenced_lease.fencing_token)
@@ -640,24 +641,14 @@ impl<P: Provider> KernelRuntime<P> {
             .journal
             .read_from(0)
             .map_err(|error| KernelError::Journal(error.to_string()))?;
-        let mut requests = HashMap::<String, OperationRequest>::new();
-        let mut active = HashMap::<String, (String, FencedLease)>::new();
+        let mut active = HashMap::<String, (JournalEntry, FencedLease)>::new();
         for entry in entries {
-            if entry.object_type == "Operation" && entry.entry_type == EntryType::Intent {
-                if let Ok(request) = serde_json::from_slice::<OperationRequest>(&entry.payload) {
-                    requests.insert(request.workload_id.clone(), request);
-                }
-                continue;
-            }
             if entry.object_type != "ResourceLease" {
                 continue;
             }
             if entry.new_phase == "ACTIVE" {
                 if let Ok(lease) = serde_json::from_slice::<FencedLease>(&entry.payload) {
-                    active.insert(
-                        lease.lease.lease_id.clone(),
-                        (entry.workload_id.clone(), lease),
-                    );
+                    active.insert(lease.lease.lease_id.clone(), (entry, lease));
                 }
             } else if matches!(entry.new_phase.as_str(), "RELEASED" | "REVOKED" | "EXPIRED") {
                 if let Some(lease_id) = serde_json::from_slice::<serde_json::Value>(&entry.payload)
@@ -668,27 +659,32 @@ impl<P: Provider> KernelRuntime<P> {
                 }
             }
         }
-        for (lease_id, (workload_id, lease)) in active {
-            let request = requests.get(&workload_id).ok_or_else(|| {
-                KernelError::Journal(format!(
-                    "orphaned lease {lease_id} has no durable operation intent"
-                ))
-            })?;
-            self.executor.append(
-                request,
-                EntryType::Commit,
-                "ResourceLease",
-                "REVOKED",
-                &serde_json::json!({
-                    "lease_id": lease_id,
-                    "fencing_token": lease.fencing_token,
-                    "reason": "runtime recovery invalidated an orphaned lease",
-                }),
-                Some(format!(
-                    "operation:{}:lease:{}:recovery-revoke",
-                    request.operation_id, lease.lease.lease_id
-                )),
-            )?;
+        for (lease_id, (grant, lease)) in active {
+            // A crash can leave the grant durable before the operation intent.
+            // Use the grant's identity to revoke it without creating executable work.
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "lease_id": lease_id,
+                "fencing_token": lease.fencing_token,
+                "reason": "runtime recovery invalidated an orphaned lease",
+            }))
+            .map_err(|error| KernelError::Serialization(error.to_string()))?;
+            let idempotency_key = format!(
+                "operation:{}:lease:{lease_id}:recovery-revoke",
+                grant.object_id
+            );
+            self.core
+                .journal
+                .append(JournalEntry {
+                    sequence: 0,
+                    entry_type: EntryType::Commit,
+                    new_phase: "REVOKED".into(),
+                    payload,
+                    idempotency_key: Some(idempotency_key),
+                    timestamp_us: 0,
+                    checksum: Vec::new(),
+                    ..grant
+                })
+                .map_err(|error| KernelError::Journal(error.to_string()))?;
         }
         Ok(())
     }

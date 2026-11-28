@@ -8,6 +8,7 @@ pub enum FaultPoint {
     EffectAfterReceipt,
     EffectAfterObservation,
     EffectAfterCommit,
+    ResourceAfterGrant,
     ResourceAfterRelease,
 }
 
@@ -20,6 +21,7 @@ impl FaultPoint {
             Self::EffectAfterReceipt => "effect.after_receipt",
             Self::EffectAfterObservation => "effect.after_observation",
             Self::EffectAfterCommit => "effect.after_commit",
+            Self::ResourceAfterGrant => "resource.after_grant",
             Self::ResourceAfterRelease => "resource.after_release",
         }
     }
