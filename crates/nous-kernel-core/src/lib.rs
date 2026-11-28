@@ -75,6 +75,15 @@ pub enum ProviderCommand {
     Execute { request: Box<OperationRequest> },
 }
 
+pub const PROVIDER_HTTPS_PROXY_ENV: &str = "NOUS_PROVIDER_HTTPS_PROXY";
+pub const PROVIDER_NO_PROXY_ENV: &str = "NOUS_PROVIDER_NO_PROXY";
+pub const PROVIDER_CA_BUNDLE_ENV: &str = "NOUS_PROVIDER_CA_BUNDLE";
+const PROVIDER_TRANSPORT_ENV: [&str; 3] = [
+    PROVIDER_HTTPS_PROXY_ENV,
+    PROVIDER_NO_PROXY_ENV,
+    PROVIDER_CA_BUNDLE_ENV,
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderResponse {
     pub ok: bool,
@@ -366,6 +375,11 @@ impl ProcessProvider {
             }
             _ => None,
         };
+        let is_builtin_cloud = match &command_body {
+            ProviderCommand::Execute { request } => request.backend == "openai-compatible",
+            ProviderCommand::Probe { request } => request.backend == "openai-compatible",
+            ProviderCommand::Health => false,
+        };
         let mut command = match external_entrypoint {
             Some(entrypoint) if entrypoint.ends_with(".py") => {
                 let mut command = Command::new("python");
@@ -408,6 +422,13 @@ impl ProcessProvider {
                 command.env(name, value);
             }
         }
+        if is_builtin_cloud {
+            for name in PROVIDER_TRANSPORT_ENV {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
+        }
         if !credential_env.is_empty() {
             nous_types::runtime_api::validate_credential_reference(credential_env)
                 .map_err(KernelError::Admission)?;
@@ -416,7 +437,11 @@ impl ProcessProvider {
                 .split(',')
                 .map(str::trim)
                 .any(|name| name == credential_env);
-            if !permitted {
+            if !permitted
+                || PROVIDER_TRANSPORT_ENV
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(credential_env))
+            {
                 return Err(KernelError::Provider(
                     "credential reference is not authorized for provider use".into(),
                 ));

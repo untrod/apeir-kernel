@@ -1,7 +1,8 @@
 use nous_kernel_core::{
     digest_bytes, digest_json, CapabilitySupport, KernelError, ModelCapabilityManifest,
     ModelPrivacy, OperationReceipt, OperationRequest, ProviderCommand, ProviderProbeReport,
-    ProviderProbeRequest, ProviderResponse, ProviderRuntimeClass,
+    ProviderProbeRequest, ProviderResponse, ProviderRuntimeClass, PROVIDER_CA_BUNDLE_ENV,
+    PROVIDER_HTTPS_PROXY_ENV, PROVIDER_NO_PROXY_ENV,
 };
 use nous_types::{ModelInvocationInput, ModelInvocationOutput};
 use serde_json::{json, Value};
@@ -165,11 +166,7 @@ async fn openai_compatible(request: &OperationRequest) -> Result<String, KernelE
         &format!("{}/{path}", request.endpoint.trim_end_matches('/')),
         allow_loopback_http,
     )?;
-    let response = reqwest::Client::builder()
-        .timeout(Duration::from_millis(request.timeout_ms.max(1)))
-        .build()
-        .map_err(|error| KernelError::Provider(error.to_string()))?
-        .post(url);
+    let response = provider_client(request.timeout_ms, !allow_loopback_http)?.post(url);
     let call = if request.credential_env.is_empty() && allow_loopback_http {
         response
     } else {
@@ -387,7 +384,7 @@ async fn probe_backend(request: &ProviderProbeRequest) -> Result<ProviderProbeRe
                 &format!("{}/models", request.endpoint.trim_end_matches('/')),
                 false,
             )?;
-            let response = probe_client(request.timeout_ms)?
+            let response = provider_client(request.timeout_ms, true)?
                 .get(url)
                 .bearer_auth(credential)
                 .send()
@@ -415,7 +412,7 @@ async fn probe_backend(request: &ProviderProbeRequest) -> Result<ProviderProbeRe
                 &format!("{}/api/tags", request.endpoint.trim_end_matches('/')),
                 true,
             )?;
-            let response = probe_client(request.timeout_ms)?
+            let response = provider_client(request.timeout_ms, false)?
                 .get(url)
                 .send()
                 .await
@@ -444,7 +441,7 @@ async fn probe_backend(request: &ProviderProbeRequest) -> Result<ProviderProbeRe
                 &format!("{}/models", request.endpoint.trim_end_matches('/')),
                 true,
             )?;
-            let mut call = probe_client(request.timeout_ms)?.get(url);
+            let mut call = provider_client(request.timeout_ms, false)?.get(url);
             if !request.credential_env.is_empty() {
                 call = call.bearer_auth(probe_credential(request)?);
             }
@@ -549,9 +546,63 @@ async fn probe_backend(request: &ProviderProbeRequest) -> Result<ProviderProbeRe
     })
 }
 
-fn probe_client(timeout_ms: u64) -> Result<reqwest::Client, KernelError> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_millis(timeout_ms.max(1)))
+fn provider_client(
+    timeout_ms: u64,
+    use_cloud_transport: bool,
+) -> Result<reqwest::Client, KernelError> {
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_millis(timeout_ms.max(1)));
+    if use_cloud_transport {
+        if let Some(proxy) = std::env::var_os(PROVIDER_HTTPS_PROXY_ENV) {
+            let invalid_proxy =
+                || KernelError::Provider("configured HTTPS proxy is invalid".into());
+            let url = reqwest::Url::parse(proxy.to_str().ok_or_else(invalid_proxy)?)
+                .map_err(|_| invalid_proxy())?;
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host().is_none()
+                || url.path() != "/"
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(invalid_proxy());
+            }
+            let proxy = reqwest::Proxy::https(url).map_err(|_| invalid_proxy())?;
+            let bypass = match std::env::var(PROVIDER_NO_PROXY_ENV) {
+                Ok(value) => reqwest::NoProxy::from_string(&value),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(KernelError::Provider(
+                        "configured proxy exclusions are invalid".into(),
+                    ));
+                }
+            };
+            builder = builder.no_proxy().proxy(proxy.no_proxy(bypass));
+        }
+        if let Some(path) = std::env::var_os(PROVIDER_CA_BUNDLE_ENV) {
+            const MAX_CA_BUNDLE_BYTES: u64 = 1024 * 1024;
+            let invalid_ca =
+                || KernelError::Provider("configured Provider CA bundle is invalid".into());
+            let file = std::fs::File::open(path).map_err(|_| invalid_ca())?;
+            if !file.metadata().map_err(|_| invalid_ca())?.is_file() {
+                return Err(invalid_ca());
+            }
+            let mut pem = Vec::new();
+            file.take(MAX_CA_BUNDLE_BYTES + 1)
+                .read_to_end(&mut pem)
+                .map_err(|_| invalid_ca())?;
+            if pem.len() as u64 > MAX_CA_BUNDLE_BYTES {
+                return Err(invalid_ca());
+            }
+            let certificates =
+                reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| invalid_ca())?;
+            if certificates.is_empty() {
+                return Err(invalid_ca());
+            }
+            for certificate in certificates {
+                builder = builder.add_root_certificate(certificate);
+            }
+        }
+    }
+    builder
         .build()
         .map_err(|error| KernelError::Provider(error.to_string()))
 }
