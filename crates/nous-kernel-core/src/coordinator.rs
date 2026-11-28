@@ -147,17 +147,33 @@ impl<P: Provider> KernelRuntime<P> {
             Some(format!("operation:{}:schedule", request.operation_id)),
         )?;
 
-        let fenced_lease = self
-            .leases
-            .grant_fenced(
-                &request.workload_id,
-                "kernel-runtime",
-                placement.resources_reserved,
-                &placement.node_id,
-                &placement.device_id,
-                true,
-            )
-            .map_err(|error| KernelError::Resource(error.to_string()))?;
+        // Built-in computation shares the reference CPU without transferring
+        // ownership of a device. Adapters and effectful work keep resource fencing.
+        let grant = if request.effect_contract.is_none()
+            && matches!(
+                request.backend.as_str(),
+                "reference"
+                    | "reference-delay"
+                    | "reference-crash"
+                    | "reference-math"
+                    | "openai-compatible"
+                    | "edge-openai-compatible"
+                    | "ollama"
+            ) {
+            LeaseManager::grant_shared
+        } else {
+            LeaseManager::grant_fenced
+        };
+        let fenced_lease = grant(
+            &self.leases,
+            &request.workload_id,
+            "kernel-runtime",
+            placement.resources_reserved,
+            &placement.node_id,
+            &placement.device_id,
+            true,
+        )
+        .map_err(|error| KernelError::Resource(error.to_string()))?;
         if let Err(error) = self.executor.append(
             request,
             EntryType::Commit,
