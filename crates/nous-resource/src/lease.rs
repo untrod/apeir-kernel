@@ -24,12 +24,17 @@ pub struct FencedLease {
     pub resource_key: String,
 }
 
+struct LeaseAuthorization {
+    token: String,
+    resource_fence: Option<String>,
+}
+
 /// Manages resource leases for active workloads.
 pub struct LeaseManager {
     /// Active leases: lease_id -> ResourceLease
     leases: Mutex<HashMap<String, ResourceLease>>,
 
-    lease_tokens: Mutex<HashMap<String, String>>,
+    lease_tokens: Mutex<HashMap<String, LeaseAuthorization>>,
 
     resource_tokens: Mutex<HashMap<String, String>>,
 
@@ -63,28 +68,18 @@ impl LeaseManager {
         device_id: &str,
         renewable: bool,
     ) -> Result<FencedLease, NousError> {
-        let lease = self.grant_internal(
+        self.grant_scoped(
             workload_id,
             principal_id,
             resources,
-            node_id,
-            device_id,
+            (node_id, device_id),
             renewable,
-        )?;
-        let resource_key = Self::resource_key(node_id, device_id);
-        let fencing_token = self.fencing.next();
-        lock_or_error(&self.lease_tokens, "lease token")?
-            .insert(lease.lease_id.clone(), fencing_token.clone());
-        lock_or_error(&self.resource_tokens, "resource token")?
-            .insert(resource_key.clone(), fencing_token.clone());
-        Ok(FencedLease {
-            lease,
-            fencing_token,
-            resource_key,
-        })
+            true,
+        )
     }
 
-    fn grant_internal(
+    /// Fence a workload independently on a shared execution resource.
+    pub fn grant_shared(
         &self,
         workload_id: &str,
         principal_id: &str,
@@ -92,27 +87,51 @@ impl LeaseManager {
         node_id: &str,
         device_id: &str,
         renewable: bool,
-    ) -> Result<ResourceLease, NousError> {
-        // Check for existing valid lease - prevent double-booking
-        {
-            let leases = lock_or_error(&self.leases, "lease")?;
-            if leases
-                .values()
-                .any(|l| l.workload_id == workload_id && l.is_valid())
-            {
-                return Err(NousError::new(
-                    ErrorCode::AlreadyExists,
-                    format!("Workload '{}' already has an active lease", workload_id),
-                ));
-            }
-        }
+    ) -> Result<FencedLease, NousError> {
+        self.grant_scoped(
+            workload_id,
+            principal_id,
+            resources,
+            (node_id, device_id),
+            renewable,
+            false,
+        )
+    }
 
+    fn grant_scoped(
+        &self,
+        workload_id: &str,
+        principal_id: &str,
+        resources: ResourceVector,
+        (node_id, device_id): (&str, &str),
+        renewable: bool,
+        resource_fenced: bool,
+    ) -> Result<FencedLease, NousError> {
+        let mut leases = lock_or_error(&self.leases, "lease")?;
+        if leases
+            .values()
+            .any(|l| l.workload_id == workload_id && l.is_valid())
+        {
+            return Err(NousError::new(
+                ErrorCode::AlreadyExists,
+                format!("Workload '{}' already has an active lease", workload_id),
+            ));
+        }
+        let mut lease_tokens = lock_or_error(&self.lease_tokens, "lease token")?;
+        let resource_key = Self::resource_key(node_id, device_id);
+        let fencing_token = self.fencing.next();
+        let resource_fence = if resource_fenced {
+            lock_or_error(&self.resource_tokens, "resource token")?
+                .insert(resource_key.clone(), fencing_token.clone());
+            Some(resource_key.clone())
+        } else {
+            None
+        };
         let now = chrono::Utc::now();
         let expires = now + self.default_duration;
-        let lease_id = uuid::Uuid::now_v7().to_string();
 
         let lease = ResourceLease {
-            lease_id: lease_id.clone(),
+            lease_id: uuid::Uuid::now_v7().to_string(),
             workload_id: workload_id.to_string(),
             principal_id: principal_id.to_string(),
             reserved: resources,
@@ -124,20 +143,14 @@ impl LeaseManager {
             renewable,
         };
 
-        let mut leases = lock_or_error(&self.leases, "lease")?;
-
-        // Double-check after acquiring write lock (no race with concurrent grant)
-        if leases
-            .values()
-            .any(|l| l.workload_id == workload_id && l.is_valid())
-        {
-            return Err(NousError::new(
-                ErrorCode::AlreadyExists,
-                format!("Workload '{}' already has an active lease", workload_id),
-            ));
-        }
-
-        leases.insert(lease_id, lease.clone());
+        leases.insert(lease.lease_id.clone(), lease.clone());
+        lease_tokens.insert(
+            lease.lease_id.clone(),
+            LeaseAuthorization {
+                token: fencing_token.clone(),
+                resource_fence,
+            },
+        );
 
         tracing::info!(
             lease_id = %lease.lease_id,
@@ -146,7 +159,11 @@ impl LeaseManager {
             "Lease granted"
         );
 
-        Ok(lease)
+        Ok(FencedLease {
+            lease,
+            fencing_token,
+            resource_key,
+        })
     }
 
     /// Renew an existing lease (extend its expiry).
@@ -233,17 +250,21 @@ impl LeaseManager {
         let Ok(lease_tokens) = self.lease_tokens.lock() else {
             return false;
         };
-        let Some(assigned_token) = lease_tokens.get(lease_id) else {
+        let Some(authorization) = lease_tokens.get(lease_id) else {
             return false;
+        };
+        if authorization.token != provided_token {
+            return false;
+        }
+        let Some(resource_key) = &authorization.resource_fence else {
+            return true;
         };
         let Ok(resource_tokens) = self.resource_tokens.lock() else {
             return false;
         };
-        let resource_key = Self::resource_key(&lease.node_id, &lease.device_id);
-        resource_tokens.get(&resource_key).is_some_and(|current| {
-            assigned_token == provided_token
-                && FencingToken::is_token_valid(current, provided_token)
-        })
+        resource_tokens
+            .get(resource_key)
+            .is_some_and(|current| FencingToken::is_token_valid(current, provided_token))
     }
 
     /// Get a lease by ID.
@@ -425,5 +446,40 @@ mod tests {
         assert!(!manager.authorize(&first.lease.lease_id, &first.fencing_token));
         assert!(manager.authorize(&second.lease.lease_id, &second.fencing_token));
         assert_ne!(first.fencing_token, second.fencing_token);
+    }
+
+    #[test]
+    fn workload_fences_coexist_without_changing_resource_ownership() {
+        let manager = LeaseManager::new(60);
+        let resources = ResourceVector::default();
+        let owner = manager
+            .grant_fenced("owner", "runtime", resources, "node", "cpu", true)
+            .unwrap();
+        let a = manager
+            .grant_shared("a", "runtime", resources, "node", "cpu", true)
+            .unwrap();
+        let b = manager
+            .grant_shared("b", "runtime", resources, "node", "cpu", true)
+            .unwrap();
+        assert!(manager.authorize(&owner.lease.lease_id, &owner.fencing_token));
+        assert!(manager.authorize(&a.lease.lease_id, &a.fencing_token));
+        assert!(manager.authorize(&b.lease.lease_id, &b.fencing_token));
+        assert!(!manager.authorize(&a.lease.lease_id, &b.fencing_token));
+        assert_eq!(
+            manager
+                .grant_fenced("a", "runtime", resources, "node", "cpu", true)
+                .unwrap_err()
+                .code,
+            ErrorCode::AlreadyExists
+        );
+
+        let successor = manager
+            .grant_fenced("successor", "runtime", resources, "node", "cpu", true)
+            .unwrap();
+        assert!(!manager.authorize(&owner.lease.lease_id, &owner.fencing_token));
+        assert!(manager.authorize(&successor.lease.lease_id, &successor.fencing_token));
+        manager.release(&a.lease.lease_id).unwrap();
+        assert!(!manager.authorize(&a.lease.lease_id, &a.fencing_token));
+        assert!(manager.authorize(&b.lease.lease_id, &b.fencing_token));
     }
 }

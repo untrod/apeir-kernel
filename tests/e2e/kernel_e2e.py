@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -311,6 +312,19 @@ class KernelProcessTests(unittest.TestCase):
         after = self.request("GetMetrics", {})["payload"]["journal_sequence"]
         self.assertEqual(first["payload"]["completed_at_us"], second["payload"]["completed_at_us"])
         self.assertEqual(before, after)
+
+    def test_02a_independent_reference_workloads_can_share_the_cpu(self) -> None:
+        requests = [
+            operation("reference", input_text=f"parallel-case-{index}:" + "x" * 65536)
+            for index in range(32)
+        ]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            responses = list(pool.map(lambda request: self.request("SubmitWorkload", request), requests))
+        for request, response in zip(requests, responses, strict=True):
+            self.assertEqual(response["status"], "success", response.get("error"))
+            self.assertEqual(response["payload"]["workload_id"], request["workload_id"])
+            self.assertEqual(response["payload"]["result"], hashlib.sha256(request["input"].encode()).hexdigest())
+        self.assertEqual(self.request("GetMetrics", {})["payload"]["active_operations"], 0)
 
     def test_02_reality_contract_requires_v3_and_configured_verifier(self) -> None:
         request = operation("reference", input_text="must not execute")
