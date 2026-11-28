@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import signal
@@ -115,10 +116,10 @@ class KernelProcessTests(unittest.TestCase):
         cls.start_process()
 
     @classmethod
-    def start_process(cls) -> None:
+    def start_process(cls, extra_environment: dict[str, str] | None = None) -> None:
         started_at = time.monotonic()
         flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-        environment = os.environ.copy()
+        environment = {**os.environ, **(extra_environment or {})}
         environment["NOUS_NKI_TOKEN"] = cls.auth_token
         cls.process = subprocess.Popen(
             [
@@ -178,9 +179,11 @@ class KernelProcessTests(unittest.TestCase):
             cls.process.stderr.close()
 
     @classmethod
-    def restart_process(cls, *, graceful: bool = False) -> None:
+    def restart_process(
+        cls, *, graceful: bool = False, extra_environment: dict[str, str] | None = None
+    ) -> None:
         cls.stop_process(graceful=graceful)
-        cls.start_process()
+        cls.start_process(extra_environment)
 
     @classmethod
     def request(
@@ -411,6 +414,82 @@ class KernelProcessTests(unittest.TestCase):
             "deterministic conformance backend; not a real model",
             response["payload"]["warnings"],
         )
+
+    def test_06a_cloud_worker_uses_only_authorized_transport_and_credentials(self) -> None:
+        connections = []
+
+        class Proxy(BaseHTTPRequestHandler):
+            def do_CONNECT(self) -> None:
+                connections.append(self.path)
+                self.send_response_only(502)
+                self.end_headers()
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        probe = {
+            "provider": "fixture",
+            "backend": "openai-compatible",
+            "model": "fixture-model",
+            "endpoint": "https://provider.fixture.invalid/v1",
+            "credential_env": "NOUS_E2E_CLOUD_CREDENTIAL",
+            "timeout_ms": 5_000,
+        }
+        with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+            proxy_environment = {
+                "NOUS_PROVIDER_HTTPS_PROXY": f"http://127.0.0.1:{proxy.server_port}",
+                "NOUS_E2E_CLOUD_CREDENTIAL": "conformance-fixture-only",
+                "NOUS_ALLOWED_CREDENTIALS": "NOUS_E2E_CLOUD_CREDENTIAL,NOUS_PROVIDER_HTTPS_PROXY",
+            }
+            thread = threading.Thread(target=proxy.serve_forever)
+            thread.start()
+            try:
+                self.restart_process(extra_environment=proxy_environment)
+                for ref in ("NOUS_E2E_UNAUTHORIZED", "NOUS_PROVIDER_HTTPS_PROXY"):
+                    rejected = self.request("ProbeEngine", {**probe, "credential_env": ref})
+                    self.assertEqual(rejected["error"]["code"], "PROVIDER_ERROR")
+                    self.assertIn("credential reference is not authorized", rejected["error"]["message"])
+                self.assertEqual(connections, [])
+
+                response = self.request("ProbeEngine", probe)
+                self.assertEqual(response["status"], "error")
+                self.assertEqual(response["error"]["code"], "PROVIDER_ERROR")
+                self.assertEqual(connections, ["provider.fixture.invalid:443"])
+
+                cloud = operation("openai-compatible", model=probe["model"])
+                cloud.update(endpoint=probe["endpoint"], credential_env=probe["credential_env"])
+                response = self.request("SubmitWorkload", cloud)
+                self.assertEqual(response["status"], "error")
+                self.assertEqual(response["error"]["code"], "PROVIDER_ERROR")
+                self.assertEqual(connections, ["provider.fixture.invalid:443"] * 2)
+
+                external = self.journal.parent / "transport_environment.py"
+                external.write_text(
+                    "import json, os, sys\n"
+                    "json.load(sys.stdin)\n"
+                    "names = ('NOUS_PROVIDER_HTTPS_PROXY', 'NOUS_E2E_CLOUD_CREDENTIAL')\n"
+                    "print(json.dumps({'ok': True, 'output': str(any(n in os.environ for n in names))}))\n",
+                    encoding="utf-8",
+                )
+                response = self.request("SubmitWorkload", operation(
+                    "external-process", model="isolation", provider_entrypoint=str(external)
+                ))
+                self.assertEqual(response["status"], "success")
+                self.assertEqual(response["payload"]["result"], "False")
+
+                bad_ca = self.journal.parent / "missing-ca.pem"
+                self.restart_process(extra_environment={
+                    **proxy_environment, "NOUS_PROVIDER_CA_BUNDLE": str(bad_ca),
+                })
+                response = self.request("ProbeEngine", probe)
+                self.assertEqual(response["status"], "error")
+                self.assertIn("configured Provider CA bundle is invalid", response["error"]["message"])
+                self.assertNotIn(str(bad_ca), response["error"]["message"])
+                self.assertEqual(connections, ["provider.fixture.invalid:443"] * 2)
+            finally:
+                proxy.shutdown()
+                thread.join(timeout=5)
+                self.restart_process()
 
     def test_07_process_failover_continues_same_workload(self) -> None:
         workload_id = f"continuity-{uuid.uuid4()}"

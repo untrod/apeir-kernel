@@ -70,10 +70,8 @@ pub fn replay_journal(journal: &Journal) -> Result<RecoveryState, NousError> {
                     .interrupted_workloads
                     .retain(|id| id != &entry.object_id);
                 state.leased_workloads.retain(|id| id != &entry.object_id);
-            } else {
-                if !state.active_workloads.contains(&entry.object_id) {
-                    state.active_workloads.push(entry.object_id.clone());
-                }
+            } else if !state.active_workloads.contains(&entry.object_id) {
+                state.active_workloads.push(entry.object_id.clone());
             }
 
             // Track interrupted workloads (were running at crash)

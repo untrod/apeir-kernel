@@ -39,6 +39,29 @@ model-neutral capability manifest; capabilities not established by a probe are
 reported as unknown. Remote adapters require HTTPS. Plain HTTP is restricted to
 loopback services.
 
+### Cloud proxy and certificate trust
+
+Set these optional variables in the environment that starts `nousd` or `apeird`
+when the built-in `openai-compatible` backend needs managed network access.
+The same configuration applies to catalog probes and inference.
+
+| Variable | Value |
+| --- | --- |
+| `NOUS_PROVIDER_HTTPS_PROXY` | HTTP or HTTPS proxy URL, including the scheme and port if required |
+| `NOUS_PROVIDER_NO_PROXY` | Optional comma-separated host or IP exclusions for that proxy |
+| `NOUS_PROVIDER_CA_BUNDLE` | Path to a PEM file of trusted CA certificates, up to 1 MiB |
+
+The CA bundle adds to the platform trust store. Server certificate and hostname
+verification stay enabled. An invalid proxy or CA configuration fails the call
+before sending a request to the provider. Keep any proxy credentials in the
+daemon's deployment configuration and protect the CA file from untrusted edits.
+
+Kernel passes these variables only to the built-in cloud backend. They cannot
+be set in an NKI request, used as model credential references, or inherited by
+external provider programs, Ollama, or the built-in edge backend. Model
+credential references still require separate authorization via
+`NOUS_ALLOWED_CREDENTIALS`.
+
 ## Continuity
 
 An observed provider failure is recorded as an abort. A continuity plan may
