@@ -605,6 +605,37 @@ class KernelProcessTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(self.provider_child_count(), 0)
 
+    def test_09a_provider_bounds_output_and_drains_verbose_diagnostics(self) -> None:
+        entrypoint = ROOT / "tests" / "e2e" / "fixtures" / "provider_echo.py"
+        oversized = operation(
+            "external-process", input_text="__oversized_result__", provider_entrypoint=str(entrypoint)
+        )
+        response = self.request("SubmitWorkload", oversized)
+        self.assertEqual(response["status"], "error")
+        self.assertEqual(response["error"]["code"], "PROVIDER_ERROR")
+        self.assertIn("provider stdout exceeds", response["error"]["message"])
+        self.assertEqual(self.provider_child_count(), 0)
+
+        verbose = operation(
+            "external-process", input_text="__verbose_diagnostics__", provider_entrypoint=str(entrypoint)
+        )
+        response = self.request("SubmitWorkload", verbose)
+        self.assertEqual(response["status"], "success")
+        self.assertEqual(response["payload"]["result"], "__verbose_diagnostics__")
+
+    def test_09b_provider_deadline_includes_blocked_request_delivery(self) -> None:
+        entrypoint = self.journal.parent / "nonreading_provider.py"
+        entrypoint.write_text("import time\ntime.sleep(10)\n", encoding="utf-8")
+        request = operation(
+            "external-process", input_text="x" * (512 * 1024), provider_entrypoint=str(entrypoint)
+        )
+        request["timeout_ms"] = 250
+        response = self.request("SubmitWorkload", request, socket_timeout=5)
+        self.assertEqual(response["status"], "error")
+        self.assertEqual(response["error"]["code"], "DEADLINE_EXCEEDED")
+        self.assertEqual(self.provider_child_count(), 0)
+        self.assertEqual(self.request("GetMetrics", {})["payload"]["active_operations"], 0)
+
     def test_10_external_provider_timeout_kills_the_process(self) -> None:
         entrypoint = ROOT / "tests" / "e2e" / "fixtures" / "provider_echo.py"
         request = operation(

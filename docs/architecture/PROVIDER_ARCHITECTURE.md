@@ -28,9 +28,17 @@ validated and converted to an `OperationReceipt`. Only the kernel may append
 the corresponding commit. A crash or malformed response produces a structured
 provider error without terminating the daemon.
 
-Timeout and cancellation terminate the worker and use the normal workload
-cleanup path. Provider code does not retry an operation. Recovery rules are
-owned by the kernel and depend on the workload's delivery semantics.
+The worker deadline and cancellation cover request delivery, pipe reads and
+process exit. The worker is terminated and reaped before failure is returned.
+Kernel reads up to 16 MiB of inline response JSON and keeps at most 64 KiB of
+diagnostics while draining the rest. Oversized responses fail before decoding.
+For large datasets, traces or solver outputs, use the distribution's artifact
+path and return an artifact reference and digest in the response.
+
+Provider code does not retry an operation. A lost response during IPC for a
+remote operation with an effect contract leaves the original operation in
+recovery. The kernel owns recovery according to the workload's delivery
+semantics.
 
 ## Capability discovery
 

@@ -10,7 +10,7 @@ schema or command exists.
 | --- | --- | --- |
 | Windows 10 x64 | Verified locally | locked Rust workspace; daemon/worker process E2E; Python and C SDKs; Micro host tests |
 | Windows ARM64 | Build support present | requires repeatable verification against the release revision |
-| Linux x64 | Build scripts present | hosted or native release-revision verification required |
+| Linux x64 | Kernel CI and process E2E | release packaging and target toolchain qualification remain separate |
 | Linux ARM64 | Not certified | native machine verification required |
 | MCU / RTOS | Portable C implementation | host tests only; no hardware certification |
 
@@ -22,7 +22,7 @@ schema or command exists.
 | Journal integrity and recovery | Verified | local SQLite journal, replay, orphan lease cleanup, safe delivery semantics |
 | Deterministic reference execution | Verified | child-process provider path |
 | Mathematical reference execution | Verified | deterministic local backend |
-| Provider crash, timeout, and cancellation handling | Verified | process-level tests |
+| Provider crash, timeout, and cancellation handling | Verified | process-level tests cover blocked request delivery, bounded responses and verbose diagnostics |
 | Extension admission and authorization binding | Verified | receipt binding and altered-request rejection |
 | OpenAI-compatible adapter | Implemented | requires operator credentials and endpoint validation; not part of offline conformance |
 | Ollama and edge-compatible adapters | Implemented | service-specific release verification required |

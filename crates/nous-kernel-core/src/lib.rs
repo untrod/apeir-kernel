@@ -37,7 +37,7 @@ use std::process::Stdio;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,6 +345,9 @@ pub struct ProcessProvider {
     program: PathBuf,
 }
 
+const PROVIDER_STDOUT_LIMIT: u64 = 16 * 1024 * 1024;
+const PROVIDER_STDERR_LIMIT: u64 = 64 * 1024;
+
 impl ProcessProvider {
     pub fn new(program: impl Into<PathBuf>) -> Self {
         Self {
@@ -398,8 +401,7 @@ impl ProcessProvider {
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
         // Keep the provider environment deliberately small, but retain the
         // Windows user-runtime locations needed by executable aliases such as
         // the Python install manager. Without LOCALAPPDATA, `python.exe` may
@@ -451,65 +453,93 @@ impl ProcessProvider {
             })?;
             command.env(credential_env, value);
         }
-        let mut child = command
-            .spawn()
-            .map_err(|error| KernelError::Provider(error.to_string()))?;
         let body = if external_entrypoint.is_some() {
             serde_json::to_vec(&external_provider_request(&command_body)?)
         } else {
             serde_json::to_vec(&command_body)
         }
         .map_err(|error| KernelError::Serialization(error.to_string()))?;
+        let mut child = command
+            .spawn()
+            .map_err(|error| KernelError::Provider(error.to_string()))?;
         let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| KernelError::Provider("provider stdin unavailable".into()))?;
-        stdin
-            .write_all(&body)
-            .await
-            .map_err(|error| KernelError::Provider(error.to_string()))?;
-        drop(stdin);
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| KernelError::Provider("provider stdout unavailable".into()))?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| KernelError::Provider("provider stderr unavailable".into()))?;
 
         let timeout = Duration::from_millis(timeout_ms.max(1));
-        let mut wait_task = tokio::spawn(child.wait_with_output());
+        let exchange = async {
+            tokio::try_join!(
+                async move {
+                    stdin.write_all(&body).await?;
+                    drop(stdin);
+                    Ok(())
+                },
+                async move {
+                    let mut response = Vec::new();
+                    stdout
+                        .take(PROVIDER_STDOUT_LIMIT + 1)
+                        .read_to_end(&mut response)
+                        .await?;
+                    if response.len() as u64 > PROVIDER_STDOUT_LIMIT {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "provider stdout exceeds the 16 MiB response limit",
+                        ));
+                    }
+                    Ok(response)
+                },
+                async move {
+                    let mut diagnostics = Vec::new();
+                    (&mut stderr)
+                        .take(PROVIDER_STDERR_LIMIT)
+                        .read_to_end(&mut diagnostics)
+                        .await?;
+                    tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
+                    Ok(diagnostics)
+                },
+                child.wait(),
+            )
+        };
         let output = tokio::select! {
-            result = &mut wait_task => result
-                .map_err(|error| KernelError::Provider(error.to_string()))?
-                .map_err(|error| KernelError::Provider(error.to_string()))?,
-            _ = cancellation.cancelled() => {
-                wait_task.abort();
-                let _ = wait_task.await;
+            result = exchange => result.map_err(|error| KernelError::Provider(error.to_string())),
+            _ = cancellation.cancelled() => Err(KernelError::Cancelled(operation_id.into())),
+            _ = tokio::time::sleep(timeout) => Err(KernelError::DeadlineExceeded(operation_id.into())),
+        };
+        let (_, stdout, stderr, status) = match output {
+            Ok(output) => output,
+            Err(error) => {
+                let _ = child.kill().await;
                 return Err(if uncertain_remote_effect {
                     KernelError::RecoveryRequired(operation_id.into())
                 } else {
-                    KernelError::Cancelled(operation_id.into())
-                });
-            }
-            _ = tokio::time::sleep(timeout) => {
-                wait_task.abort();
-                let _ = wait_task.await;
-                return Err(if uncertain_remote_effect {
-                    KernelError::RecoveryRequired(operation_id.into())
-                } else {
-                    KernelError::DeadlineExceeded(operation_id.into())
+                    error
                 });
             }
         };
         let response = if external_entrypoint.is_some() {
-            normalize_external_provider_response(&command_body, &output.stdout)
+            normalize_external_provider_response(&command_body, &stdout)
         } else {
-            serde_json::from_slice::<ProviderResponse>(&output.stdout)
+            serde_json::from_slice::<ProviderResponse>(&stdout)
                 .map_err(|error| KernelError::Serialization(error.to_string()))
         };
-        if !output.status.success() {
+        if !status.success() {
             if let Ok(response) = &response {
                 if !response.ok {
                     return Err(provider_response_error(response, operation_id));
                 }
             }
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stderr = String::from_utf8_lossy(&stderr).trim().to_string();
             return Err(KernelError::Provider(if stderr.is_empty() {
-                format!("provider process exited with status {}", output.status)
+                format!("provider process exited with status {status}")
             } else {
                 stderr
             }));
