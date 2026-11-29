@@ -739,17 +739,11 @@ impl<P: Provider> KernelRuntime<P> {
         &self,
         operation_id: &str,
     ) -> Result<Option<DecisionTrace>, KernelError> {
-        let entries = self
+        Ok(self
             .core
             .journal
-            .read_from(0)
-            .map_err(|error| KernelError::Journal(error.to_string()))?;
-        Ok(entries
-            .iter()
-            .rev()
-            .find(|entry| {
-                entry.object_type == "SchedulerDecision" && entry.object_id == operation_id
-            })
+            .read_latest_object_entry("SchedulerDecision", operation_id, None)
+            .map_err(|error| KernelError::Journal(error.to_string()))?
             .and_then(|entry| serde_json::from_slice(&entry.payload).ok()))
     }
 

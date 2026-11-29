@@ -389,6 +389,47 @@ impl Journal {
         Ok(entries)
     }
 
+    /// Read the newest entry for an object, optionally restricted to a workload
+    /// and entry type. Uses the object index without loading unrelated payloads.
+    pub fn read_latest_object_entry(
+        &self,
+        object_type: &str,
+        object_id: &str,
+        scope: Option<(&str, EntryType)>,
+    ) -> Result<Option<JournalEntry>, NousError> {
+        let (workload_id, entry_type) = match scope {
+            Some((workload_id, entry_type)) => (Some(workload_id), Some(entry_type.as_str())),
+            None => (None, None),
+        };
+        let conn = self.conn.lock().map_err(|_| {
+            NousError::new(ErrorCode::Internal, "Journal connection lock is poisoned")
+        })?;
+        conn.prepare_cached(
+            "SELECT sequence, workload_id, entry_type, object_type, object_id,
+                    previous_phase, new_phase, generation, payload, fencing_token,
+                    actor, idempotency_key, timestamp_us, checksum
+             FROM journal_entries
+             WHERE object_type = ?1 AND object_id = ?2
+               AND (?3 IS NULL OR workload_id = ?3)
+               AND (?4 IS NULL OR entry_type = ?4)
+             ORDER BY sequence DESC LIMIT 1",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_row(
+                    params![object_type, object_id, workload_id, entry_type],
+                    decode_entry,
+                )
+                .optional()
+        })
+        .map_err(|error| {
+            NousError::new(
+                ErrorCode::Internal,
+                format!("Failed to read the latest journal entry for an object: {error}"),
+            )
+        })
+    }
+
     /// Read all entries from a given sequence number (for watch/resume).
     pub fn read_from(&self, from_sequence: u64) -> Result<Vec<JournalEntry>, NousError> {
         let conn = self.conn.lock().map_err(|_| {
@@ -608,6 +649,62 @@ mod tests {
         let seq2 = journal.append(make_entry(Some("key-1"))).unwrap();
         assert_eq!(seq1, seq2); // Same sequence - idempotent
         assert_eq!(journal.read_workload("test-workload-1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn latest_object_entry_respects_identity_type_and_sequence() {
+        let journal = Journal::open_in_memory().unwrap();
+        let entry = make_entry(None);
+        journal.append(entry.clone()).unwrap();
+        let newest_sequence = journal.append(entry.clone()).unwrap();
+        let other_workload = journal
+            .append(JournalEntry {
+                workload_id: "another-workload".into(),
+                ..entry.clone()
+            })
+            .unwrap();
+        journal
+            .append(JournalEntry {
+                entry_type: EntryType::Commit,
+                ..entry.clone()
+            })
+            .unwrap();
+        journal
+            .append(JournalEntry {
+                object_type: "AnotherType".into(),
+                ..entry.clone()
+            })
+            .unwrap();
+        journal
+            .append(JournalEntry {
+                object_id: "another-object".into(),
+                ..entry.clone()
+            })
+            .unwrap();
+
+        let read = |scope| {
+            journal
+                .read_latest_object_entry(&entry.object_type, &entry.object_id, scope)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(
+            read(Some((&entry.workload_id, EntryType::Transition))).sequence,
+            newest_sequence
+        );
+        assert_eq!(
+            read(Some(("another-workload", EntryType::Transition))).sequence,
+            other_workload
+        );
+        assert_eq!(read(None).entry_type, EntryType::Commit);
+        assert!(journal
+            .read_latest_object_entry(
+                &entry.object_type,
+                &entry.object_id,
+                Some((&entry.workload_id, EntryType::Intent)),
+            )
+            .unwrap()
+            .is_none());
     }
 
     #[test]
