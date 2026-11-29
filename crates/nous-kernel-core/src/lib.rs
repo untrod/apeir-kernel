@@ -1365,18 +1365,13 @@ impl<P: Provider> DurableExecutor<P> {
         entry_type: EntryType,
         object_type: &str,
     ) -> Result<Option<T>, KernelError> {
-        let entries = self
-            .journal
-            .read_workload(&request.workload_id)
-            .map_err(|error| KernelError::Journal(error.to_string()))?;
-        entries
-            .iter()
-            .rev()
-            .find(|entry| {
-                entry.entry_type == entry_type
-                    && entry.object_type == object_type
-                    && entry.object_id == request.operation_id
-            })
+        self.journal
+            .read_latest_object_entry(
+                object_type,
+                &request.operation_id,
+                Some((&request.workload_id, entry_type)),
+            )
+            .map_err(|error| KernelError::Journal(error.to_string()))?
             .map(|entry| {
                 serde_json::from_slice(&entry.payload)
                     .map_err(|error| KernelError::Serialization(error.to_string()))
