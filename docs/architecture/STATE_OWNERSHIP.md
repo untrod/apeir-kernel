@@ -21,7 +21,10 @@ queues, provider health, metrics, registries, and projections are derived views.
 
 1. Cross-component mutation uses an owner method, never a shared mutable map.
 2. A persisted transition is immutable and checksummed.
-3. Recovery revokes orphaned leases before granting a new fenced lease.
+3. Recovery revokes orphaned leases before granting a new fenced lease. It
+   uses the original grant's operation identity even if a crash occurred before
+   the operation intent was recorded. Revoking the lease does not create an
+   intent or dispatch the operation.
 4. Provider success is not reality success. Only bound
    `EffectVerification(MATCH)` authorizes commit.
 5. Large evidence remains in Artifact Runtime. Journal owns only immutable
